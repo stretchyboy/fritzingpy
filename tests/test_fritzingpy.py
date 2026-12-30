@@ -77,16 +77,20 @@ class FritzingTest(unittest.TestCase):
         self.assertLess(gaps[0], 2)
         self.assertGreater(gaps[1], 4)
 
-    def test_connect_packs_traces_when_they_cannot_be_spread_out(self):
+    def test_connect_spreads_traces_after_connecting_them(self):
         self.sketch.add("FakePot_1", "P1", x=30, y=10)
+        comforts = []
 
-        def only_packed(start, goal, obstacles, bounds, comfort):
-            if comfort:
-                raise RoutingError("too roomy")
+        def record(start, goal, obstacles, bounds, comfort):
+            comforts.append(comfort)
+            if comfort and len(comforts) == 2:
+                raise RoutingError("cannot improve")
             return route(start, goal, obstacles, bounds, comfort)
 
-        with patch("fritzingpy.sketch.route", only_packed):
+        with patch("fritzingpy.sketch.route", record):
             self.sketch.connect("P1.2", "J2.2")
+        self.assertEqual(comforts[0], 0)
+        self.assertGreater(comforts[-1], 0)
         self.assertTrue(self.sketch["J2.2"].used)
 
     def test_route_avoids_obstacles_between_grid_points_and_at_goal(self):

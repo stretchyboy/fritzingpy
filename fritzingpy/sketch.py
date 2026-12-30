@@ -16,6 +16,7 @@ _IGNORED = {"WireModuleID", "HoleModuleID", "ViaModuleID", "NoteModuleID",
 _LAYERS = {"bottom": ("copper0trace", "#f28a00"), "top": ("copper1trace", "#ffcb33")}
 _TRACE_WIDTH = 2.16  # 24 mil
 _CLEARANCE = 1.35  # 15 mil
+_SPREAD_PASSES = 3
 
 
 def _matrix(geometry):
@@ -264,32 +265,40 @@ class Sketch:
                 self._add_unrouted(a, b)
             return
 
-        bounds = self._bounds()
-        # Spread the traces out; if they cannot all fit like that, pack them.
-        for comfort in (COMFORT, 0):
-            tried, order = set(), list(range(len(nets)))
-            while True:
-                tried.add(tuple(order))
-                paths, planned = {}, []
-                try:
-                    for n in order:
-                        ends = tuple(pin.pad[:2] for pin in nets[n])
-                        paths[n] = route(*ends,
-                                         self._obstacles(trace_layer, ends, planned),
-                                         bounds, comfort)
-                        planned += zip(paths[n], paths[n][1:])
-                    break
-                except RoutingError:
-                    order.remove(n)
-                    order.insert(0, n)
-                    if tuple(order) in tried or len(tried) > 3 * len(nets):
-                        break
-            if len(paths) == len(nets):
+        bounds, tried = self._bounds(), set()
+        order = list(range(len(nets)))
+
+        def find(n, planned, comfort):
+            ends = tuple(pin.pad[:2] for pin in nets[n])
+            return route(*ends, self._obstacles(trace_layer, ends, planned),
+                         bounds, comfort)
+
+        # First pack everything in, which leaves the most room to connect...
+        while True:
+            tried.add(tuple(order))
+            paths, planned = {}, []
+            try:
+                for n in order:
+                    paths[n] = find(n, planned, 0)
+                    planned += zip(paths[n], paths[n][1:])
                 break
-        else:
-            a, b = nets[n]
-            raise RoutingError(f"no room on the {layer} layer to connect "
-                               f"{a.ref} to {b.ref}")
+            except RoutingError:
+                order.remove(n)
+                order.insert(0, n)
+                if tuple(order) in tried or len(tried) > 3 * len(nets):
+                    a, b = nets[n]
+                    raise RoutingError(f"no room on the {layer} layer to connect "
+                                       f"{a.ref} to {b.ref}") from None
+
+        # ...then spread the traces out, moving one at a time into free space.
+        for _ in range(_SPREAD_PASSES):
+            for n in order:
+                others = [segment for m, path in paths.items() if m != n
+                          for segment in zip(path, path[1:])]
+                try:
+                    paths[n] = find(n, others, COMFORT)
+                except RoutingError:
+                    pass  # keep the path it has
 
         for n, (a, b) in enumerate(nets):
             self._add_trace(a, b, paths[n], trace_layer, color, autoroutable)
