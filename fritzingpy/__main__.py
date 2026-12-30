@@ -3,6 +3,7 @@ import argparse
 import keyword
 import re
 
+from .parts import PartLibrary
 from .sketch import Sketch
 
 
@@ -29,7 +30,8 @@ def python_code(sketch):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m fritzingpy", description=__doc__)
-    parser.add_argument("template", help=".fzz file to read")
+    parser.add_argument("template", nargs="?", help=".fzz file to read")
+    parser.add_argument("--find", metavar="TEXT", help="search the parts library")
     parser.add_argument("--parts", action="append", help="fritzing-parts folder")
     parser.add_argument("--aliases", help='file of "TITLE.PIN = name" lines')
     parser.add_argument("--write-aliases", metavar="FILE",
@@ -38,6 +40,12 @@ def main(argv=None):
                         help="write Python constants for the pins")
     args = parser.parse_args(argv)
 
+    if args.find:
+        for part in PartLibrary(parts_dirs=args.parts).find(args.find):
+            print(f"{part.module_id}  {part.title}\n    {part.path}")
+        return
+    if not args.template:
+        parser.error("a template is required")
     sketch = Sketch(args.template, args.parts)
     if args.aliases:
         sketch.load_aliases(args.aliases)

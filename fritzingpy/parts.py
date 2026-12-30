@@ -1,4 +1,4 @@
-"""Part definitions: connector names and PCB pad positions.
+"""Part definitions: the data Fritzing keeps in .fzp and footprint SVG files.
 
 All lengths are in Fritzing scene units (90 per inch).
 """
@@ -16,8 +16,10 @@ IDENTITY = (1, 0, 0, 1, 0, 0)
 Pad = namedtuple("Pad", "x y radius")
 # connectors: [(id, name)] in pin order; pads: {id: Pad}; size: (width, height)
 # holes: Pads of copper which is not a connector, such as mounting holes
-PartDef = namedtuple("PartDef", "module_id connectors pads size path holes")
+PartDef = namedtuple("PartDef", "module_id title family properties connectors "
+                                "pads size path holes")
 
+_SUBFOLDERS = ("core", "user", "contrib", "obsolete")
 _HEADER = re.compile(r"generic_(double_row_)?(?:fe)?male_pin_header_(\d+)_100mil$")
 
 
@@ -126,13 +128,20 @@ def _generic_header(module_id, double, count):
         column, row = (0, i) if i < rows else (1, count - 1 - i)
         pads[f"connector{i}"] = Pad(6.3 + 9 * column, 6.3 + 9 * row, 3.5)
     connectors = [(f"connector{i}", f"Pin {i + 1}") for i in range(count)]
+    title = f"Generic pin header - {count} pins"
     size = (21.6 if double else 12.6, 9 * rows + 3.6)
-    return PartDef(module_id, connectors, pads, size, f"{module_id}.fzp", [])
+    return PartDef(module_id, title, "pin header", {}, connectors, pads, size,
+                   f"{module_id}.fzp", [])
 
 
 def _pin_order(connector):
     match = re.match(r"connector(\d+)$", connector[0])
     return int(match.group(1)) if match else math.inf
+
+
+def _family(root):
+    return next((p.text or "" for p in root.iterfind("properties/property")
+                 if p.get("name") == "family"), "")
 
 
 class PartLibrary:
@@ -152,22 +161,44 @@ class PartLibrary:
         self._index = None
         self._cache = {}
 
-    def _build_index(self):
-        index = {}
+    @property
+    def index(self):
+        """{moduleIdRef: (file path or embedded name, .fzp XML)}"""
+        if self._index is None:
+            self._index = {}
+            for name, data in self.embedded.items():
+                if name.endswith(".fzp"):
+                    self._add_to_index(name, data)
+            for folder in self.dirs:
+                for sub in _SUBFOLDERS:
+                    for path in sorted((folder / sub).glob("*.fzp")):
+                        self._add_to_index(path, path.read_bytes())
+        return self._index
 
-        def add(source, data):
-            match = re.search(rb"<module[^>]*\smoduleId=[\"']([^\"']+)", data)
-            if match:
-                index.setdefault(match.group(1).decode(), source)
+    def _add_to_index(self, source, data):
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError:
+            return
+        if root.get("moduleId"):
+            self._index.setdefault(root.get("moduleId"), (source, root))
 
-        for name, data in self.embedded.items():
-            if name.endswith(".fzp"):
-                add(name, data)
-        for folder in self.dirs:
-            for sub in ("core", "user", "contrib", "obsolete"):
-                for path in sorted((folder / sub).glob("*.fzp")):
-                    add(path, path.read_bytes())
-        return index
+    def find(self, text):
+        """PartDefs whose moduleIdRef, title or family contains text."""
+        text = text.lower()
+        return [self.get(module_id) for module_id, (_, root) in self.index.items()
+                if any(text in value.lower() for value in
+                       (module_id, root.findtext("title", ""), _family(root)))]
+
+    def from_svg(self, svg):
+        """PartDefs which use the SVG file (a name or path) in any view.
+
+        SVG files do not record a moduleIdRef, and several parts may share one.
+        """
+        name = Path(svg).name
+        return [self.get(module_id) for module_id, (_, root) in self.index.items()
+                if any(Path(layers.get("image", "")).name == name
+                       for layers in root.iterfind("views/*/layers"))]
 
     def _svg(self, source, image):
         if isinstance(source, str):
@@ -175,7 +206,7 @@ class PartLibrary:
             if data:
                 return data
         for folder in self.dirs:
-            for sub in ("core", "user", "contrib", "obsolete"):
+            for sub in _SUBFOLDERS:
                 path = folder / "svg" / sub / image
                 if path.is_file():
                     return path.read_bytes()
@@ -188,14 +219,10 @@ class PartLibrary:
         return self._cache[module_id]
 
     def _load(self, module_id):
-        if self._index is None:
-            self._index = self._build_index()
-        source = self._index.get(module_id)
-        if source is None:
+        if module_id not in self.index:
             match = _HEADER.match(module_id)
             return match and _generic_header(module_id, match.group(1), int(match.group(2)))
-        data = self.embedded[source] if isinstance(source, str) else source.read_bytes()
-        root = ET.fromstring(data)
+        source, root = self.index[module_id]
         connectors, svg_ids = [], {}
         for node in root.findall("connectors/connector"):
             connectors.append((node.get("id"), node.get("name", "")))
@@ -208,5 +235,11 @@ class PartLibrary:
         if layers is not None:
             svg = self._svg(source, layers.get("image"))
             if svg:
-                size, pads, holes = read_svg(svg, svg_ids)
-        return PartDef(module_id, connectors, pads, size, str(source), holes)
+                try:
+                    size, pads, holes = read_svg(svg, svg_ids)
+                except (ValueError, AttributeError, ET.ParseError):
+                    pass  # unreadable footprint: the pins can still be listed
+        properties = {p.get("name"): p.text or ""
+                      for p in root.iterfind("properties/property")}
+        return PartDef(module_id, root.findtext("title", ""), _family(root), properties,
+                       connectors, pads, size, str(source), holes)

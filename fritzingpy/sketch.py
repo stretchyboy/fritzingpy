@@ -197,19 +197,25 @@ class Sketch:
         ET.SubElement(instance, "views")
         return instance
 
-    def add(self, module_id, title, x, y, rotation=0):
+    def add(self, part, title, x, y, rotation=0, properties=None):
         """Place a part on the top of the board.
+
+        part is a moduleIdRef or a PartDef from self.library. properties sets
+        values such as {"resistance": "10k"}.
 
         x and y give the position of its center in mm from the board's top
         left corner, and rotation is in degrees clockwise.
         """
         if any(i.findtext("title") == title for i in self._instances):
             raise ValueError(f"there is already a part titled {title!r}")
+        module_id = getattr(part, "module_id", part)
         definition = self.library.get(module_id)
         if definition is None or not all(definition.size):
             raise ValueError(f"cannot find the part {module_id!r} and its PCB "
                              "footprint; check parts_dirs")
         instance = self._new_instance(module_id, definition.path, title)
+        for name, value in (properties or {}).items():
+            ET.SubElement(instance, "property", name=name, value=value)
         half_w, half_h = definition.size[0] / 2, definition.size[1] / 2
         left = self.origin[0] + x * UNITS_PER_MM - half_w
         top = self.origin[1] + y * UNITS_PER_MM - half_h

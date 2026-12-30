@@ -4,7 +4,8 @@
 
 Each pot's middle leg goes to the next free pin of the POT_HEADER part, and
 each button to the next free pin of BUTTON_HEADER, over the bottom layer.
-Change the positions (mm from the board's top left) to suit your board.
+The positions (mm from the board's top left) suit a 150 x 90 mm board with
+POT_HEADER below the left half and BUTTON_HEADER below the right half.
 """
 import argparse
 
@@ -19,13 +20,15 @@ def build(sketch):
     if len(pot_pins) < 8 or len(button_pins) < 8:
         raise SystemExit(f"{POT_HEADER} and {BUTTON_HEADER} each need 8 free pins")
 
+    # A 4 x 2 bank of pots on the left and of buttons on the right, so that
+    # each bank can sit above its header: traces on one layer cannot cross.
     pots, buttons = [], []
     for i in range(8):
-        column, row = i % 4, i // 4
+        row, column = divmod(i, 4)
         pots.append(sketch.add(POTENTIOMETER, f"P{i + 1}",
-                               x=15 + 24 * column, y=14 + 22 * row))
-    for i in range(8):
-        buttons.append(sketch.add(PUSHBUTTON, f"S{i + 1}", x=10 + 12.5 * i, y=60))
+                               x=14 + 19 * column, y=14 + 22 * row))
+        buttons.append(sketch.add(PUSHBUTTON, f"S{i + 1}",
+                                  x=94 + 14 * column, y=18 + 20 * row))
 
     # Place everything before routing, so that traces avoid every pad.
     sketch.connect_all(
