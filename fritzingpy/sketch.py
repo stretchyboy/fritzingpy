@@ -5,7 +5,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from .parts import IDENTITY, UNITS_PER_MM, PartLibrary, apply
-from .router import RoutingError, route
+from .router import COMFORT, RoutingError, route
 
 POTENTIOMETER = "alps-starter-pot9mm"
 PUSHBUTTON = "20A9BBEE34_ST"
@@ -15,7 +15,7 @@ _IGNORED = {"WireModuleID", "HoleModuleID", "ViaModuleID", "NoteModuleID",
             "LogoTextModuleID", "newLogoImageModuleID"}
 _LAYERS = {"bottom": ("copper0trace", "#f28a00"), "top": ("copper1trace", "#ffcb33")}
 _TRACE_WIDTH = 2.16  # 24 mil
-_CLEARANCE = 0.9  # 10 mil
+_CLEARANCE = 1.35  # 15 mil
 
 
 def _matrix(geometry):
@@ -234,16 +234,16 @@ class Sketch:
                     "m31": _number(offset_x), "m32": _number(offset_y), "m33": "1"})
         return Part(self, instance)
 
-    def connect(self, a, b, layer="bottom"):
-        """Route a copper trace between two pins (Pin objects or references)."""
-        self.connect_all([(a, b)], layer)
+    def connect(self, a, b, layer="bottom", *, routed=True, autoroutable=True):
+        """Connect two pins (Pin objects or references)."""
+        self.connect_all([(a, b)], layer, routed=routed, autoroutable=autoroutable)
 
-    def connect_all(self, pairs, layer="bottom"):
-        """Route a trace for each (pin, pin) pair on one layer.
+    def connect_all(self, pairs, layer="bottom", *, routed=True, autoroutable=True):
+        """Connect each (pin, pin) pair.
 
-        If a trace is boxed in by the others, it is moved earlier in the
-        routing order and they are all routed again. Nothing is changed
-        unless every pair can be routed.
+        With routed=False, leave connections for Fritzing's autorouter.
+        Otherwise, route traces on one layer, optionally marking them
+        autoroutable. Nothing is changed unless every pair can be routed.
         """
         trace_layer, color = _LAYERS[layer]
         nets = []
@@ -254,30 +254,47 @@ class Sketch:
                     raise ValueError(f"the PCB position of {pin.ref} is unknown")
             nets.append((a, b))
 
-        bounds, tried = self._bounds(), set()
-        order = list(range(len(nets)))
-        while True:
-            tried.add(tuple(order))
-            paths, planned = {}, []
-            try:
-                for n in order:
-                    ends = tuple(pin.pad[:2] for pin in nets[n])
-                    paths[n] = route(*ends, self._obstacles(trace_layer, ends, planned),
-                                     bounds)
-                    planned += zip(paths[n], paths[n][1:])
+        if not routed:
+            for a, b in nets:
+                for pin in (a, b):
+                    for view in ("breadboardView", "schematicView", "pcbView"):
+                        if pin.part.element.find(f"views/{view}") is None:
+                            raise ValueError(f"{pin.ref} has no {view}")
+            for a, b in nets:
+                self._add_unrouted(a, b)
+            return
+
+        bounds = self._bounds()
+        # Spread the traces out; if they cannot all fit like that, pack them.
+        for comfort in (COMFORT, 0):
+            tried, order = set(), list(range(len(nets)))
+            while True:
+                tried.add(tuple(order))
+                paths, planned = {}, []
+                try:
+                    for n in order:
+                        ends = tuple(pin.pad[:2] for pin in nets[n])
+                        paths[n] = route(*ends,
+                                         self._obstacles(trace_layer, ends, planned),
+                                         bounds, comfort)
+                        planned += zip(paths[n], paths[n][1:])
+                    break
+                except RoutingError:
+                    order.remove(n)
+                    order.insert(0, n)
+                    if tuple(order) in tried or len(tried) > 3 * len(nets):
+                        break
+            if len(paths) == len(nets):
                 break
-            except RoutingError:
-                order.remove(n)
-                order.insert(0, n)
-                if tuple(order) in tried or len(tried) > 3 * len(nets):
-                    a, b = nets[n]
-                    raise RoutingError(f"no room on the {layer} layer to connect "
-                                       f"{a.ref} to {b.ref}") from None
+        else:
+            a, b = nets[n]
+            raise RoutingError(f"no room on the {layer} layer to connect "
+                               f"{a.ref} to {b.ref}")
 
         for n, (a, b) in enumerate(nets):
-            self._add_trace(a, b, paths[n], trace_layer, color)
+            self._add_trace(a, b, paths[n], trace_layer, color, autoroutable)
 
-    def _add_trace(self, a, b, path, trace_layer, color):
+    def _add_trace(self, a, b, path, trace_layer, color, autoroutable):
         title_number = sum(i.get("moduleIdRef") == "WireModuleID" for i in self._instances)
         wires = []
         for (x1, y1), (x2, y2) in zip(path, path[1:]):
@@ -289,7 +306,7 @@ class Sketch:
                 view.set("bottom", "true")
             ET.SubElement(view, "geometry", z="6.5", x=_number(x1), y=_number(y1),
                           x1="0", y1="0", x2=_number(x2 - x1), y2=_number(y2 - y1),
-                          wireFlags="4")
+                          wireFlags=str(4 | (32 if autoroutable else 0)))
             ET.SubElement(view, "wireExtras", mils="24", color=color,
                           opacity="1", banded="0")
             wires.append(wire)
@@ -304,6 +321,28 @@ class Sketch:
         for first, second in chain:
             self._link(first, second)
             self._link(second, first)
+
+    def _add_unrouted(self, a, b):
+        number = sum(i.get("moduleIdRef") == "WireModuleID" for i in self._instances)
+        wire = self._new_instance("WireModuleID", ":/resources/parts/core/wire.fzp",
+                                  f"Wire{number + 1}")
+        x1, y1 = a.pad[:2]
+        x2, y2 = b.pad[:2]
+        for view_name, layer in (("schematicView", "schematicTrace"),
+                                 ("breadboardView", "breadboardWire"),
+                                 ("pcbView", "copper1trace")):
+            view = ET.SubElement(wire.find("views"), view_name, layer=layer)
+            ET.SubElement(view, "geometry", z="5.5", x=_number(x1), y=_number(y1),
+                          x1="0", y1="0", x2=_number(x2 - x1), y2=_number(y2 - y1),
+                          wireFlags="128")
+            ET.SubElement(view, "wireExtras", mils="10", color="#404040",
+                          opacity="1", banded="0")
+            for pin, connector_id in ((a, "connector0"), (b, "connector1")):
+                part_view = pin.part.element.find(f"views/{view_name}")
+                part_end = pin.part.element.get("modelIndex"), pin.id, part_view
+                wire_end = wire.get("modelIndex"), connector_id, view
+                self._link(part_end, wire_end)
+                self._link(wire_end, part_end)
 
     @staticmethod
     def _link(source, target):
@@ -344,7 +383,8 @@ class Sketch:
                 continue
             geometry = view.find("geometry")
             module_id = instance.get("moduleIdRef")
-            if module_id == "WireModuleID" and view.get("layer") == trace_layer:
+            if (module_id == "WireModuleID" and view.get("layer") == trace_layer
+                    and int(geometry.get("wireFlags", "4")) & 4):
                 x, y = float(geometry.get("x")), float(geometry.get("y"))
                 far = x + float(geometry.get("x2")), y + float(geometry.get("y2"))
                 segments.append(((x, y), far))

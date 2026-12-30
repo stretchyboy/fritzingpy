@@ -5,12 +5,17 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fritzingpy import PartLibrary, RoutingError, Sketch  # noqa: E402
 from fritzingpy.__main__ import main, python_code  # noqa: E402
+from fritzingpy.router import _segment_distance, route  # noqa: E402
+from examples import microswirl_top_panel  # noqa: E402
+from examples.pots_and_buttons import POTENTIOMETER, PUSHBUTTON, build  # noqa: E402
 
 FZP = """<module moduleId="FakePot_1">
 <title>Fake Potentiometer</title>
@@ -61,6 +66,38 @@ class FritzingTest(unittest.TestCase):
     def traces(self, sketch):
         return [i for i in sketch.root.find("instances")
                 if i.get("moduleIdRef") == "WireModuleID"]
+
+    def test_route_leaves_extra_space_when_there_is_room(self):
+        obstacle = (22.5, 1.5, 22.5, 1.5, 1)
+        gaps = []
+        for comfort in (0, 5):
+            path = route((0, 0), (45, 0), [obstacle], (-20, -20, 65, 20), comfort)
+            gaps.append(min(_segment_distance(*a, *b, *obstacle[:4])
+                            for a, b in zip(path, path[1:])))
+        self.assertLess(gaps[0], 2)
+        self.assertGreater(gaps[1], 4)
+
+    def test_connect_packs_traces_when_they_cannot_be_spread_out(self):
+        self.sketch.add("FakePot_1", "P1", x=30, y=10)
+
+        def only_packed(start, goal, obstacles, bounds, comfort):
+            if comfort:
+                raise RoutingError("too roomy")
+            return route(start, goal, obstacles, bounds, comfort)
+
+        with patch("fritzingpy.sketch.route", only_packed):
+            self.sketch.connect("P1.2", "J2.2")
+        self.assertTrue(self.sketch["J2.2"].used)
+
+    def test_route_avoids_obstacles_between_grid_points_and_at_goal(self):
+        for goal, obstacle in (((9, 0), (1.125, 0, 1.125, 0, 0.4)),
+                               ((4, 0), (3.75, 0, 3.75, 0, 0.1)),
+                               ((9, 0), (1.125, -0.5, 1.125, 0.5, 0.1))):
+            with self.subTest(goal=goal):
+                path = route((0, 0), goal, [obstacle], (-5, -5, 12, 5))
+                for a, b in zip(path, path[1:]):
+                    self.assertGreaterEqual(
+                        _segment_distance(*a, *b, *obstacle[:4]), obstacle[4])
 
     def test_pins_and_usage(self):
         self.assertEqual(len(self.sketch.pins()), 8)
@@ -136,6 +173,141 @@ class FritzingTest(unittest.TestCase):
         with self.assertRaises(RoutingError):
             self.sketch.connect_all([("P1.2", "J2.2"), ("P2.2", "J2.3")])
         self.assertEqual(len(list(self.sketch.root.iter())), before)
+
+    def test_unrouted_connections_survive_saving(self):
+        pot = self.sketch.add("FakePot_1", "P1", x=30, y=10)
+        views = self.sketch.part("J2").element.find("views")
+        for name, layer in (("breadboardView", "breadboard"),
+                            ("schematicView", "schematic")):
+            view = ET.SubElement(views, name, layer=layer)
+            ET.SubElement(view, "geometry", x="100", y="150")
+        self.sketch.connect(pot["wiper"], "J2.2", routed=False)
+        self.sketch.save(self.dir / "out.fzz")
+        saved = Sketch(self.dir / "out.fzz", self.parts)
+        self.assertTrue(saved["P1.wiper"].used)
+        self.assertTrue(saved["J2.2"].used)
+        wire = self.traces(saved)[-1]
+        for name in ("breadboardView", "schematicView", "pcbView"):
+            view = wire.find(f"views/{name}")
+            self.assertEqual(view.find("geometry").get("wireFlags"), "128")
+            self.assertEqual(len(view.findall("connectors/connector")), 2)
+        self.assertFalse(int(wire.find("views/pcbView/geometry").get("wireFlags")) & 4)
+
+    def test_unrouted_missing_view_does_not_change_sketch(self):
+        self.sketch.add("FakePot_1", "P1", x=30, y=10)
+        before = ET.tostring(self.sketch.root)
+        with self.assertRaisesRegex(ValueError, "breadboardView"):
+            self.sketch.connect("P1.2", "J2.2", routed=False)
+        self.assertEqual(ET.tostring(self.sketch.root), before)
+
+    def test_trace_autoroutable_flag(self):
+        self.sketch.add("FakePot_1", "P1", x=30, y=10)
+        self.sketch.connect("P1.2", "J2.2")
+        for wire in self.traces(self.sketch)[1:]:
+            self.assertEqual(wire.find("views/pcbView/geometry").get("wireFlags"), "36")
+
+    def test_trace_can_be_excluded_from_autorouting(self):
+        self.sketch.add("FakePot_1", "P1", x=30, y=10)
+        self.sketch.connect("P1.2", "J2.2", autoroutable=False)
+        for wire in self.traces(self.sketch)[1:]:
+            self.assertEqual(wire.find("views/pcbView/geometry").get("wireFlags"), "4")
+
+    def test_pots_and_buttons_example_uses_panel_signal_pins(self):
+        pot = (FZP.replace("FakePot_1", POTENTIOMETER)
+               .replace('name="ccw"', 'name="1 GND"')
+               .replace('name="wiper"', 'name="2 Wiper"')
+               .replace("</connectors>",
+                        '<connector id="connector2" name="3 Supply"><views>'
+                        '<pcbView><p svgId="mount"/></pcbView></views></connector>'
+                        '<connector id="connector3" name="MP1 GND"><views>'
+                        '<pcbView><p svgId="pad0"/></pcbView></views></connector>'
+                        '<connector id="connector4" name="MP2 GND"><views>'
+                        '<pcbView><p svgId="pad1"/></pcbView></views></connector></connectors>'))
+        button = FZP.replace("FakePot_1", PUSHBUTTON).replace('name="ccw"', 'name="1 GND"').replace(
+            "</connectors>", '<connector id="connector2" name="3 Signal"><views>'
+            '<pcbView><p svgId="mount"/></pcbView></views></connector></connectors>')
+        (self.parts / "core" / "panel-pot.fzp").write_text(pot)
+        (self.parts / "core" / "panel-button.fzp").write_text(button)
+        header_fz = FZ.replace("female_pin_header_4", "female_pin_header_10", 1).replace(
+            "female_pin_header_4", "female_pin_header_8", 1).replace(
+            "</instances>", '<instance moduleIdRef="generic_female_pin_header_4_100mil" '
+            'modelIndex="5"><title>J3</title><views><pcbView layer="copper0">'
+            '<geometry x="120" y="120"/></pcbView></views></instance></instances>')
+        with zipfile.ZipFile(self.template, "w") as archive:
+            archive.writestr("template.fz", header_fz)
+        sketch = Sketch(self.template, self.parts)
+        for header in ("J1", "J2", "J3"):
+            views = sketch.part(header).element.find("views")
+            for name, layer in (("breadboardView", "breadboard"),
+                                ("schematicView", "schematic")):
+                view = ET.SubElement(views, name, layer=layer)
+                ET.SubElement(view, "geometry", x="0", y="0")
+
+        build(sketch)
+        sketch.save(self.dir / "panel.fzz")
+        saved = Sketch(self.dir / "panel.fzz", self.parts)
+        for i in range(1, 9):
+            self.assertEqual(saved.part(f"P{i}").module_id, POTENTIOMETER)
+            self.assertTrue(saved[f"P{i}.2"].used)
+        for i in range(1, 7):
+            self.assertEqual(saved.part(f"S{i}").module_id, PUSHBUTTON)
+            self.assertTrue(saved[f"S{i}.3"].used)
+        parts = {i.get("modelIndex"): i.findtext("title")
+                 for i in saved.root.findall("instances/instance")}
+        links = set()
+        for wire in self.traces(saved)[1:]:
+            view = wire.find("views/pcbView")
+            self.assertEqual(view.find("geometry").get("wireFlags"), "128")
+            ends = []
+            for connector in view.findall("connectors/connector"):
+                target = connector.find("connects/connect")
+                ends.append((parts[target.get("modelIndex")], target.get("connectorId")))
+            links.add(frozenset(ends))
+        expected = set()
+        for i in range(1, 9):
+            expected.add(frozenset(((f"P{i}", "connector1"), ("J1", f"connector{i}"))))
+            for pin in (0, 3, 4):
+                expected.add(frozenset(((f"P{i}", f"connector{pin}"), ("J3", "connector0"))))
+            expected.add(frozenset(((f"P{i}", "connector2"), ("J3", "connector1"))))
+        for i in range(1, 7):
+            expected.add(frozenset(((f"S{i}", "connector2"), ("J2", f"connector{i-1}"))))
+            expected.add(frozenset(((f"S{i}", "connector0"), ("J3", "connector0"))))
+        self.assertEqual(links, expected)
+
+    def test_pots_and_buttons_requires_six_free_button_pins(self):
+        sketch = Mock()
+        sketch.free_pins.side_effect = [list(range(8)), list(range(5))]
+        with self.assertRaisesRegex(SystemExit, "J2 needs 6 free pins"):
+            build(sketch)
+        sketch.add.assert_not_called()
+
+    def test_microswirl_labels_follow_part_positions(self):
+        for title, offset in (("P1", (6, -4)), ("S1", (2, -3.5))):
+            part = self.sketch.add("FakePot_1", title, x=20, y=15)
+            microswirl_top_panel.add_label(part, *offset)
+            for name in ("schematicView", "pcbView"):
+                view = part.element.find(f"views/{name}")
+                geometry, label = view.find("geometry"), view.find("titleGeometry")
+                self.assertEqual(label.get("visible"), "true")
+                self.assertEqual(label.get("fontSize"), "5")
+                self.assertEqual(label.get("textColor"), "#ffffff")
+                self.assertIsNotNone(label.find('displayKey[@key=""]'))
+                self.assertAlmostEqual(float(label.get("x")) - float(geometry.get("x")),
+                                       offset[0] * 90 / 25.4)
+                self.assertAlmostEqual(float(label.get("y")) - float(geometry.get("y")),
+                                       offset[1] * 90 / 25.4)
+            self.assertIsNone(part.element.find("views/breadboardView/titleGeometry"))
+
+    def test_microswirl_main_uses_fixed_paths_and_routing(self):
+        folder = Path(microswirl_top_panel.__file__).resolve().parents[2] / \
+            "Microswirl participant pack" / "Fritzing"
+        with patch.object(microswirl_top_panel, "Sketch") as sketch, \
+                patch.object(microswirl_top_panel, "build") as build_panel:
+            microswirl_top_panel.main()
+        sketch.assert_called_once_with(folder / "template.fzz")
+        build_panel.assert_called_once_with(sketch.return_value, routed=True, autoroutable=False)
+        sketch.return_value.save.assert_called_once_with(
+            folder / "MEG_microswirl.fzz")
 
 
 if __name__ == "__main__":

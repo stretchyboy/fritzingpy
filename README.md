@@ -54,11 +54,26 @@ sketch.save("out.fzz")
 * `part[2]` or `part["wiper"]` is a pin. `sketch["knob 1"]` is a named pin.
 * `connect(a, b)` routes one trace. `connect_all(pairs)` routes many, changing
   the order if one gets boxed in. Add all parts first, so traces avoid them.
+  Pass `routed=False` to leave connections for Fritzing's autorouter instead.
+  Python-routed traces are autoroutable by default; pass `autoroutable=False`
+  to set Fritzing's "Do not autoroute" flag.
 
 [`examples/pots_and_buttons.py`](examples/pots_and_buttons.py) places 8 pots and
-8 buttons and wires their signal pins to `J2` and `J3`. Its positions suit a
-150 x 90 mm board with `J2` under the left half and `J3` under the right, so
-change them to suit your template.
+6 buttons using the TT P0915N-FC15BR10K and Omron B3F-1000 panel parts
+embedded in the Microswirl template, and connects their signal pins to `J1`
+and `J2`. It connects pot grounds and mounting pins and button grounds to
+`J3.1`, and pot supplies to `J3.2` (3.3 V), matching the two-control example.
+All connections are unrouted by default. Use `--route` to route the signals in
+Python, and add `--do-not-autoroute` to exclude those traces from Fritzing's
+autorouter; ground and supply remain unrouted. The positions suit a 120 x 90 mm
+board, so change them to suit your template.
+
+[`examples/microswirl_top_panel.py`](examples/microswirl_top_panel.py) is a
+specific panel layout. Run it without arguments; `main()` uses the sibling
+Microswirl participant pack's `template.fzz` and writes
+`MEG_microswirl.fzz`, routing signals with the "Do not autoroute" flag. It
+overwrites that file, so any manual changes or copper fills saved in it are
+lost.
 
 ## Other parts
 
@@ -85,10 +100,14 @@ there, along with the path of that file on this computer.
 
 ## Limitations
 
-* Only the PCB view is wired. No breadboard or schematic connections are made.
+* Python-routed traces are wired only in the PCB view. Unrouted connections
+  also appear in the breadboard and schematic views.
 * The router is simple: traces on one layer only, with no vias. Traces cannot
   cross, so where you put parts and which pins you pick matters. It raises
   `RoutingError`, leaving the sketch unchanged, if it cannot connect everything.
+  It keeps at least 15 mil (0.381 mm) from its modelled obstacles, and about
+  1.5 mm more where there is room, but does not check copper fills or every
+  possible footprint shape.
 * Run Fritzing's Design Rules Check before ordering a board.
 
 ## Tests
